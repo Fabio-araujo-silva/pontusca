@@ -33,7 +33,7 @@ Pela sua máquina (sem esperar o push): `npm run build:vercel` e depois `npx ver
 | `JWT_SECRET` | assinatura do login |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | primeiro admin, criado pelo seed se não houver nenhum |
 | `SANDBOX_AUTOSTART` | `1` = o sandbox se gera e joga sozinho quando alguém abre `/?sandbox=1` |
-| `FUNCTION_REGION` | região da função (a mesma do banco) |
+| `FUNCTION_REGION` | região da função, a mesma do banco (sem ela: `gru1`, São Paulo) |
 
 ## O que muda por dentro
 

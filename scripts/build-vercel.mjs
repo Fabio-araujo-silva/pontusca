@@ -90,8 +90,8 @@ try {
         supportsResponseStreaming: true,
         // o robô do sandbox anda em laços de até ~50 s depois da resposta
         maxDuration: 90,
-        // perto do banco (cada lance são algumas idas e voltas até ele)
-        ...(process.env.FUNCTION_REGION && { regions: [process.env.FUNCTION_REGION] }),
+        // perto do banco (cada lance são algumas idas e voltas até ele): São Paulo, salvo aviso
+        regions: [process.env.FUNCTION_REGION || 'gru1'],
       },
       null,
       2,
