@@ -152,6 +152,9 @@ model Match {
   countsForStandings Boolean            @default(true)
   summary            String             @default("{}") // JSON do placar calculado (cache p/ feed)
   seq                Int                @default(0)
+  // sobe a cada mudança do jogo: com vários processos no mesmo banco (Postgres),
+  // o cache ao vivo de cada um só vale enquanto o rev for o mesmo
+  rev                Int                @default(0)
   manualResult       String? // JSON {home, away, winner, note} lançado pelo admin
   notes              String?
   isSandbox          Boolean            @default(false)
@@ -277,4 +280,37 @@ model PointAdjustment {
   createdAt     DateTime    @default(now())
 
   @@index([tournamentId])
+}
+
+// Avisos ao vivo (placar novo, feed mudou, escala...) pra quem acompanha por
+// consulta periódica, sem WebSocket. Só é usada com vários processos (Postgres):
+// num processo só os avisos ficam em memória. Linhas velhas são apagadas sozinhas.
+model LiveTick {
+  id        Int      @id @default(autoincrement())
+  kind      String // summary | feed | standings | catalog | staff
+  env       String // real | sandbox | all
+  matchId   String?
+  payload   String   @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// Chave-valor pequeno (estado do simulador do sandbox entre processos)
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// Audiência de quem acompanha por consulta: uma linha por aba aberta, renovada
+// de tempos em tempos (só ids de jogo, nada pessoal)
+model Presence {
+  sid      String   @id
+  env      String // real | sandbox
+  open     String?
+  watching String   @default("[]")
+  seenAt   DateTime
+
+  @@index([env, seenAt])
 }

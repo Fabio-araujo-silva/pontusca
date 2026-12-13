@@ -19,6 +19,10 @@ const RANK: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40, 
 export interface ReqCtx {
   req: string;
   user?: string; // "Nome <id> (PAPEL)"
+  /** guardado só durante esta requisição (ex.: jogo já conferido no banco) */
+  memo?: Map<string, unknown>;
+  /** gravações que precisam terminar antes de a resposta sair (avisos ao vivo) */
+  pending?: Promise<unknown>[];
 }
 
 export const LOG_DIR = resolve(process.env.LOG_DIR ?? join(__dirname, '..', '..', 'logs'));
@@ -26,7 +30,9 @@ const MIN: Level = (process.env.LOG_LEVEL as Level) in RANK ? (process.env.LOG_L
 const RETENTION_DAYS = Number(process.env.LOG_RETENTION_DAYS ?? 14);
 // passou disso no dia, só warn/error entram (protege o disco num dia de pico)
 const MAX_BYTES = Number(process.env.LOG_MAX_MB ?? 200) * 1024 * 1024;
-const ECHO = process.env.NODE_ENV === 'production'; // em produção também vai pro stdout (logs do Fly)
+// na Vercel não há disco pra gravar: o registro vai só pro stdout (logs da função)
+const NO_FILE = !!process.env.VERCEL;
+const ECHO = NO_FILE || process.env.NODE_ENV === 'production'; // em produção também vai pro stdout (logs do Fly)
 
 export const reqStore = new AsyncLocalStorage<ReqCtx>();
 export const newReqId = () => randomBytes(6).toString('hex');
@@ -108,7 +114,7 @@ export function write(lvl: Level, ev: string, data: Record<string, unknown> = {}
     ...(ctx && src === 'api' && { req: ctx.req, ...(ctx.user && { user: ctx.user }) }),
     ...(redact(data) as object),
   });
-  const s = file();
+  const s = NO_FILE ? null : file();
   if (s && (bytes < MAX_BYTES || RANK[lvl] >= RANK.warn)) {
     s.write(line + '\n');
     bytes += line.length + 1;
