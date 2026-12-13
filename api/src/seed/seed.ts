@@ -38,7 +38,8 @@ async function main() {
     const email = (process.env.ADMIN_EMAIL ?? 'admin@arquibancada.app').toLowerCase();
     const password = process.env.ADMIN_PASSWORD ?? 'arquibancada123';
     await prisma.user.create({ data: { name: process.env.ADMIN_NAME ?? 'Admin', email, role: 'ADMIN', passwordHash: await bcrypt.hash(password, 10) } });
-    console.log(`👤 admin criado: ${email} / ${password}  (troque a senha no painel)`);
+    // senha vinda do ambiente não vai pro log (o log do build fica guardado no provedor)
+    console.log(`👤 admin criado: ${email} / ${process.env.ADMIN_PASSWORD ? '(senha de ADMIN_PASSWORD)' : password}  (troque a senha no painel)`);
   }
 
   if (process.env.NODE_ENV !== 'production') {

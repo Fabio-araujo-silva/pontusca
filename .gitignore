@@ -12,3 +12,6 @@ api/prisma/*.db*
 !.env.example
 # registro do servidor (npm run logs)
 api/logs/
+# saída do build da Vercel e schema Postgres gerado (scripts/build-vercel.mjs)
+.vercel
+api/prisma/postgres/
