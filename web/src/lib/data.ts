@@ -5,7 +5,7 @@ import { useMemo } from 'react';
 import type { Highlight, InstitutionDTO, MatchSummary, SportDTO, TournamentDTO } from '@shared/types';
 import { get } from './api';
 import { SANDBOX } from './sandbox';
-import { useOnReconnect, useRooms, useSocketEvent } from './socket';
+import { useOnReconnect, useRooms, useSocketEvent, withVersion } from './socket';
 
 export interface Bootstrap {
   tournaments: TournamentDTO[];
@@ -18,7 +18,7 @@ export function useBootstrap() {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ['bootstrap', SANDBOX],
-    queryFn: () => get<Bootstrap>(`/public/bootstrap?sandbox=${SANDBOX ? 1 : 0}`),
+    queryFn: () => get<Bootstrap>(withVersion(`/public/bootstrap?sandbox=${SANDBOX ? 1 : 0}`)),
     staleTime: 60_000,
   });
   useSocketEvent('catalog:changed', () => qc.invalidateQueries({ queryKey: ['bootstrap'] }));
@@ -109,7 +109,7 @@ export function useLiveSync() {
 
 const feedQuery = (tournamentId?: string) => ({
   queryKey: ['feed', tournamentId],
-  queryFn: () => get<MatchSummary[]>(`/public/tournaments/${tournamentId}/feed`),
+  queryFn: () => get<MatchSummary[]>(withVersion(`/public/tournaments/${tournamentId}/feed`)),
   enabled: !!tournamentId,
   staleTime: 30_000,
   refetchOnWindowFocus: true,

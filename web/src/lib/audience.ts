@@ -2,7 +2,7 @@
 // qual está aberto. Só serve pro painel do admin ("quantos estão vendo").
 // Nada pessoal sai daqui: só ids de jogo, agregados por aba.
 import { RefObject, useEffect } from 'react';
-import { getSocket } from './socket';
+import { onConnect, sendWatch } from './socket';
 
 const onScreen = new Map<string, number>(); // id -> nº de cards visíveis (o mesmo jogo pode aparecer 2x)
 let open: string | null = null;
@@ -11,11 +11,10 @@ let mounted = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 function send() {
-  const s = getSocket();
-  if (!mounted) return void s.emit('watch', { off: true });
+  if (!mounted) return sendWatch({ off: true });
   // aba em segundo plano / tela apagada: continua online, mas não está "vendo" nada
   const hidden = document.visibilityState === 'hidden';
-  s.emit('watch', { sandbox, open: hidden ? null : open, watching: hidden ? [] : [...onScreen.keys()] });
+  sendWatch({ sandbox, open: hidden ? null : open, watching: hidden ? [] : [...onScreen.keys()].sort() });
 }
 
 // agrupa as mudanças da rolagem num envio só
@@ -28,14 +27,12 @@ function schedule(delay = 400) {
 export function useAudience(focused: string | null, isSandbox: boolean) {
   useEffect(() => {
     mounted++;
-    const s = getSocket();
-    const resend = () => send();
     const vis = () => schedule(0);
-    s.on('connect', resend);
+    const off = onConnect(() => send());
     document.addEventListener('visibilitychange', vis);
     return () => {
       mounted--;
-      s.off('connect', resend);
+      off();
       document.removeEventListener('visibilitychange', vis);
       schedule(0);
     };

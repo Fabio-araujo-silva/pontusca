@@ -7,6 +7,7 @@ import { MatchCard } from '@/components/match/MatchCard';
 import { Button, cx, Empty } from '@/components/ui/primitives';
 import { FlagPatternShapes, TeamFlag } from '@/components/ui/TeamFlag';
 import { get } from '@/lib/api';
+import { withVersion } from '@/lib/socket';
 import { useFeed } from '@/lib/data';
 import { alpha, fmtScore } from '@/lib/format';
 import { useProfile } from '@/lib/profile';
@@ -25,7 +26,7 @@ export default function InstitutionPage() {
   const [open, setOpen] = useState<string | null>(null);
   const standings = useQuery({
     queryKey: ['standings', tournament?.id],
-    queryFn: () => get<StandingsDTO>(`/public/tournaments/${tournament!.id}/standings`),
+    queryFn: () => get<StandingsDTO>(withVersion(`/public/tournaments/${tournament!.id}/standings`)),
     enabled: !!tournament,
   });
 

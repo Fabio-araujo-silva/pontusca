@@ -9,6 +9,7 @@ import { cx, Empty, Segmented, Spinner } from '@/components/ui/primitives';
 import { SportIcon } from '@/components/ui/SportIcon';
 import { TeamFlag } from '@/components/ui/TeamFlag';
 import { get } from '@/lib/api';
+import { withVersion } from '@/lib/socket';
 import { FALLBACK_INST } from '@/lib/data';
 import { fmtScore, GENDER, GENDER_SHORT, onColor, teamTone } from '@/lib/format';
 import { Chip } from '@/components/ui/Chip';
@@ -22,7 +23,7 @@ export default function Standings() {
   }, [setCompactTitle]);
   const q = useQuery({
     queryKey: ['standings', tournament?.id],
-    queryFn: () => get<StandingsDTO>(`/public/tournaments/${tournament!.id}/standings`),
+    queryFn: () => get<StandingsDTO>(withVersion(`/public/tournaments/${tournament!.id}/standings`)),
     enabled: !!tournament,
     staleTime: 10_000,
   });

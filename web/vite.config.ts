@@ -27,7 +27,8 @@ export default defineConfig({
     chunkSizeWarningLimit: 900,
     rollupOptions: {
       output: {
-        manualChunks: { react: ['react', 'react-dom', 'react-router-dom'], motion: ['framer-motion'], query: ['@tanstack/react-query', 'socket.io-client'] },
+        // socket.io-client fica fora: é carregado sob demanda e nem entra no build de consulta (VITE_LIVE=poll)
+        manualChunks: { react: ['react', 'react-dom', 'react-router-dom'], motion: ['framer-motion'], query: ['@tanstack/react-query'] },
       },
     },
   },

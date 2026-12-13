@@ -6,6 +6,7 @@ import { Link } from 'react-router-dom';
 import type { InstitutionDTO, MatchDetail, MatchSummary, PlayerView, SportDTO, TimelineItem } from '@shared/types';
 import { usePublic } from '@/pages/public/PublicLayout';
 import { get } from '@/lib/api';
+import { withVersion } from '@/lib/socket';
 import { alpha, fmtScore, longDate, onColor, teamTone, timeHM, visibleOnDark } from '@/lib/format';
 import { Button, cx, Segmented, toast } from '../ui/primitives';
 import { TeamFlag } from '../ui/TeamFlag';
@@ -18,7 +19,7 @@ type Tab = 'lances' | 'escalacoes' | 'numeros' | 'resultado' | 'info';
 export function useMatchDetail(id: string, summary?: MatchSummary) {
   return useQuery({
     queryKey: ['match', id],
-    queryFn: () => get<MatchDetail>(`/public/matches/${id}`),
+    queryFn: () => get<MatchDetail>(withVersion(`/public/matches/${id}`)),
     staleTime: 15_000,
     placeholderData: (prev) => prev ?? (summary ? ({ ...summary, timeline: [], lineups: { home: [], away: [] }, stats: [] } as MatchDetail) : undefined),
   });

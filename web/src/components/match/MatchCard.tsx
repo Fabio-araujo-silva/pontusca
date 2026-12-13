@@ -8,6 +8,7 @@ import type { Highlight, InstitutionDTO, MatchSummary } from '@shared/types';
 import { usePublic } from '@/pages/public/PublicLayout';
 import { useOnScreen } from '@/lib/audience';
 import { get } from '@/lib/api';
+import { withVersion } from '@/lib/socket';
 import { onHighlight } from '@/lib/data';
 import { alpha, fmtScore, onColor, teamTone } from '@/lib/format';
 import { useNow } from '@/lib/hooks';
@@ -40,7 +41,7 @@ export const MatchCard = memo(function MatchCard({ m, expanded, onToggle }: { m:
         type="button"
         onClick={() => onToggle?.(m.id)}
         // começa a buscar o lance a lance no toque (antes do clique completar)
-        onPointerDown={() => !expanded && void qc.prefetchQuery({ queryKey: ['match', m.id], queryFn: () => get(`/public/matches/${m.id}`), staleTime: 15_000 })}
+        onPointerDown={() => !expanded && void qc.prefetchQuery({ queryKey: ['match', m.id], queryFn: () => get(withVersion(`/public/matches/${m.id}`)), staleTime: 15_000 })}
         className="relative z-10 block w-full overflow-hidden px-4 pb-3.5 pt-3 text-left"
         aria-expanded={expanded}
       >
