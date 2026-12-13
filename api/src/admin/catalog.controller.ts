@@ -3,6 +3,7 @@
 import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
 import { AuthGuard, AuthService, AuthUser, CurrentUser, Roles } from '../auth/auth';
+import { anyCase } from '../common/env';
 import { toInstitution, toSport, toTournament } from '../common/mappers';
 import { HEX, parse, uniqueSlug } from '../common/util';
 import { LiveBus, LiveService } from '../live/live.service';
@@ -375,7 +376,7 @@ export class AthletesController {
   @Get('athletes')
   async list(@Query('institutionId') institutionId?: string, @Query('q') q?: string) {
     return this.prisma.athlete.findMany({
-      where: { ...(institutionId && { institutionId }), ...(q && { name: { contains: q } }) },
+      where: { ...(institutionId && { institutionId }), ...(q && { name: { contains: q, ...anyCase() } }) },
       include: { rosters: { include: { sport: { select: { name: true } } } } },
       orderBy: { name: 'asc' },
       take: 500,

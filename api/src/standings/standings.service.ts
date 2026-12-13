@@ -1,9 +1,11 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { ScoringRule } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { multi } from '../common/env';
 import { json } from '../common/util';
 import { Coalescer, Payload } from '../common/payload';
 import { LiveBus, LiveService } from '../live/live.service';
+import { Outbox } from '../live/outbox';
 import type { Gender, MatchSummary, ModalityTable, ModalityTableRow, StandingRow, StandingsDTO } from '../shared/types';
 
 interface Rule {
@@ -50,10 +52,13 @@ export class StandingsService {
   // último status/manual visto de cada jogo: lance de jogo AO VIVO não muda a classificação
   private seen = new Map<string, string>();
   private building = new Coalescer<Payload>();
+  // vários processos: vale por pouco tempo, com o nº do último aviso visto ao calcular
+  private shared = new Map<string, { payload: Payload; at: number; seen: number }>();
 
   constructor(
     private prisma: PrismaService,
     private live: LiveService,
+    private outbox: Outbox,
     bus: LiveBus,
   ) {
     bus.on('summary', (s: MatchSummary) => {
@@ -71,7 +76,20 @@ export class StandingsService {
   }
 
   /** Classificação pronta pra servir; recalcula uma vez por versão, mesmo com mil pedidos juntos. */
-  async payload(tournamentId: string) {
+  async payload(tournamentId: string, v?: string) {
+    if (multi()) {
+      // o resultado pode ter entrado por outro processo: sem "versão" em memória,
+      // recalcula a cada 2 s ou quando o navegador já viu um aviso mais novo (`v`)
+      const { need, mark } = await this.outbox.seen(v);
+      const hit = this.shared.get(tournamentId);
+      if (hit && Date.now() - hit.at < 2000 && hit.seen >= need) return hit.payload;
+      return this.building.run(`${tournamentId}:s${mark}`, async () => {
+        const payload = new Payload(JSON.stringify(await this.compute(tournamentId)));
+        if (this.shared.size > 100) this.shared.clear();
+        this.shared.set(tournamentId, { payload, at: Date.now(), seen: mark });
+        return payload;
+      });
+    }
     const gen = this.gen.get(tournamentId) ?? 0;
     const c = this.cache.get(tournamentId);
     if (c && c.gen === gen) return c.payload;
@@ -89,7 +107,7 @@ export class StandingsService {
       this.prisma.placement.findMany({ where: { tournamentId } }),
       this.prisma.pointAdjustment.findMany({ where: { tournamentId } }),
     ]);
-    const summaries = new Map((await Promise.all(matches.map((m) => this.live.summary(m.id).catch(() => null)))).filter((x): x is MatchSummary => !!x).map((x) => [x.id, x]));
+    const summaries = await this.live.summaryMap(matches.map((m) => m.id));
 
     const ruleFor = (sportId: string, gender: string): Rule => {
       const r =

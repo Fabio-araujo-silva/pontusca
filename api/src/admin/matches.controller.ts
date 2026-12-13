@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { AuthGuard, AuthUser, CurrentUser, Roles } from '../auth/auth';
 import { log } from '../common/log';
 import { json, parse } from '../common/util';
-import { LiveGateway } from '../live/live.gateway';
+import { PresenceService } from '../live/presence';
 import { LiveBus, LiveService } from '../live/live.service';
 import { saveParticipants } from '../live/mesa.controller';
 import { PrismaService } from '../prisma/prisma.service';
@@ -72,16 +72,17 @@ export class MatchesController {
       take: 1000,
       include: { mesario: { select: { id: true, name: true, phone: true } }, backupMesario: { select: { id: true, name: true, phone: true } } },
     });
-    return Promise.all(
-      rows.map(async (r) => ({
-        summary: await this.live.summary(r.id),
+    const summaries = await this.live.summaryMap(rows.map((r) => r.id));
+    return rows
+      .filter((r) => summaries.has(r.id))
+      .map((r) => ({
+        summary: summaries.get(r.id)!,
         mesario: r.mesario,
         backup: r.backupMesario,
         backupEnabled: r.backupEnabled,
         countsForStandings: r.countsForStandings,
         notes: r.notes,
-      })),
-    );
+      }));
   }
 
   @Get(':id')
@@ -383,13 +384,13 @@ export class DashboardController {
   constructor(
     private prisma: PrismaService,
     private live: LiveService,
-    private gateway: LiveGateway,
+    private presenceService: PresenceService,
   ) {}
 
   /** Quantos torcedores estão vendo cada jogo agora (o painel consulta a cada poucos segundos). */
   @Get('presence')
   presence(@Query('sandbox') sandbox?: string) {
-    return this.gateway.presence(sandbox === '1');
+    return this.presenceService.presence(sandbox === '1');
   }
 
   @Get()
@@ -403,7 +404,8 @@ export class DashboardController {
       orderBy: { scheduledAt: 'asc' },
       include: { mesario: { select: { id: true, name: true, phone: true } }, backupMesario: { select: { id: true, name: true, phone: true } } },
     });
-    const items = await Promise.all(rows.map(async (r) => ({ summary: await this.live.summary(r.id), mesario: r.mesario, backup: r.backupMesario, backupEnabled: r.backupEnabled })));
+    const summaries = await this.live.summaryMap(rows.map((r) => r.id));
+    const items = rows.filter((r) => summaries.has(r.id)).map((r) => ({ summary: summaries.get(r.id)!, mesario: r.mesario, backup: r.backupMesario, backupEnabled: r.backupEnabled }));
     const alerts: { level: 'warn' | 'danger'; matchId: string; message: string }[] = [];
     for (const it of items) {
       const s = it.summary;

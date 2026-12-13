@@ -20,7 +20,8 @@ export class Payload {
 /** Envia com cache HTTP: 304 se o navegador já tem essa versão, gzip pronto se aceitar. */
 export function sendPayload(req: Request, res: Response, p: Payload, maxAge: number) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', `public, max-age=${maxAge}`);
+  // s-maxage: na Vercel a borda guarda a resposta pelo mesmo tempo (milhares de pedidos iguais = 1 na função)
+  res.setHeader('Cache-Control', `public, max-age=${maxAge}, s-maxage=${maxAge}`);
   res.setHeader('ETag', p.etag);
   res.setHeader('Vary', 'Accept-Encoding');
   if (req.headers['if-none-match'] === p.etag) {

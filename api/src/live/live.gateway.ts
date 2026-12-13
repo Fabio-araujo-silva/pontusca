@@ -3,8 +3,8 @@ import { ConnectedSocket, MessageBody, OnGatewayConnection, SubscribeMessage, We
 import type { Namespace, Socket } from 'socket.io';
 import type { Highlight, MatchSummary } from '../shared/types';
 import { LiveBus } from './live.service';
+import { leanTick, ROOM } from './outbox';
 
-const ROOM = /^(feed|feed:sandbox|ops|ops:sandbox|mesa|match:[a-z0-9]{10,40})$/;
 const MATCH_ID = /^[a-z0-9]{10,40}$/;
 
 export interface Presence {
@@ -38,9 +38,7 @@ export class LiveGateway implements OnGatewayConnection, OnModuleInit {
       this.server.to(`match:${summary.id}`).to(sb ? 'ops:sandbox' : 'ops').emit('summary', { summary, highlight });
       // milhares de torcedores: só os campos que mudam num lance (~metade do tamanho).
       // Venue, times, horário etc. já estão no feed; mudaram -> `feed:changed`.
-      const { nextActions: _n, suggestEnd: _s, ...live } = summary.live;
-      const { id, tournamentId, seq, status, score, winner, wo, manual, lastEvent, updatedAt, isSandbox } = summary;
-      this.server.to(sb ? 'feed:sandbox' : 'feed').emit('tick', { t: { id, tournamentId, seq, status, score, live, winner, wo, manual, lastEvent, updatedAt, isSandbox }, h: highlight });
+      this.server.to(sb ? 'feed:sandbox' : 'feed').emit('tick', leanTick(summary, highlight));
     });
     this.bus.on('feed', (p: { tournamentId: string; isSandbox: boolean }) => {
       this.server.to(p.isSandbox ? ['feed:sandbox', 'ops:sandbox'] : ['feed', 'ops']).emit('feed:changed', p);
@@ -84,8 +82,10 @@ export class LiveGateway implements OnGatewayConnection, OnModuleInit {
 
   presence(sandbox: boolean): Presence {
     const env = sandbox ? 'sandbox' : 'real';
-    const rooms = this.server.adapter.rooms;
     const matches: Presence['matches'] = {};
+    // na Vercel o socket nunca sobe (quem acompanha por consulta é contado no PresenceService)
+    const rooms = this.server?.adapter?.rooms;
+    if (!rooms) return { online: 0, matches };
     const slot = (id: string) => (matches[id] ??= { watching: 0, open: 0 });
     for (const [name, set] of rooms) {
       if (name.startsWith(`w:${env}:`)) slot(name.slice(env.length + 3)).watching = set.size;

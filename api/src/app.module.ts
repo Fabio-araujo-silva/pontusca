@@ -10,8 +10,10 @@ import { ClientLogController } from './common/http-log';
 import { LiveGateway } from './live/live.gateway';
 import { LiveBus, LiveService } from './live/live.service';
 import { MesaController } from './live/mesa.controller';
+import { LivePollController, Outbox, SandboxPump } from './live/outbox';
+import { PresenceService, WatchController } from './live/presence';
 import { PrismaModule } from './prisma/prisma.service';
-import { FeedService, PublicController } from './public/public.controller';
+import { FeedService, HealthController, PublicController } from './public/public.controller';
 import { SandboxController } from './sandbox/sandbox.controller';
 import { SandboxService } from './sandbox/sandbox.service';
 import { StandingsService } from './standings/standings.service';
@@ -38,6 +40,7 @@ const WEB_DIST = [join(__dirname, '..', '..', 'web', 'dist'), join(__dirname, '.
       : []),
   ],
   controllers: [
+    HealthController,
     PublicController,
     MesaController,
     InstitutionsController,
@@ -50,7 +53,9 @@ const WEB_DIST = [join(__dirname, '..', '..', 'web', 'dist'), join(__dirname, '.
     ScoringController,
     SandboxController,
     ClientLogController,
+    LivePollController,
+    WatchController,
   ],
-  providers: [LiveBus, LiveService, LiveGateway, FeedService, StandingsService, SandboxService],
+  providers: [LiveBus, LiveService, LiveGateway, Outbox, SandboxPump, PresenceService, FeedService, StandingsService, SandboxService],
 })
 export class AppModule {}

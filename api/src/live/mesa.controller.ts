@@ -77,17 +77,18 @@ export class MesaController {
       take: 200,
       select: { id: true, mesarioId: true, backupMesarioId: true, backupEnabled: true, isSandbox: true, home: true, away: true },
     });
-    return Promise.all(
-      rows.map(async (r) => ({
-        summary: await this.live.summary(r.id),
+    const summaries = await this.live.summaryMap(rows.map((r) => r.id));
+    return rows
+      .filter((r) => summaries.has(r.id))
+      .map((r) => ({
+        summary: summaries.get(r.id)!,
         // atléticas junto: as de sandbox não vêm no bootstrap público
         home: r.home ? toInstitution(r.home) : null,
         away: r.away ? toInstitution(r.away) : null,
         role: r.mesarioId === user.id ? 'primary' : r.backupMesarioId === user.id ? 'backup' : 'admin',
         backupEnabled: r.backupEnabled,
         canOperate: this.live.canOperate(user, r),
-      })),
-    );
+      }));
   }
 
   @Get('matches/:id')

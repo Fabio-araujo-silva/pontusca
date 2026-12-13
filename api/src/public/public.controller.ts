@@ -1,9 +1,11 @@
 import { Controller, Get, Header, Injectable, NotFoundException, Param, Query, Req, Res } from '@nestjs/common';
 import { createHash } from 'crypto';
 import type { Request, Response } from 'express';
+import { multi } from '../common/env';
 import { toInstitution, toSport, toTournament } from '../common/mappers';
 import { Coalescer, Payload, sendPayload } from '../common/payload';
 import { LiveBus, LiveService } from '../live/live.service';
+import { Outbox } from '../live/outbox';
 import { PrismaService } from '../prisma/prisma.service';
 import type { InstitutionDTO, MatchSummary, TournamentDTO } from '../shared/types';
 import { StandingsService } from '../standings/standings.service';
@@ -33,10 +35,14 @@ export class FeedService {
   private bootGen = 0;
   private building = new Coalescer<Map<string, MatchSummary>>();
   private bootBuilding = new Coalescer<Payload>();
+  // vários processos: resposta guardada por pouco tempo, com o nº do último aviso visto ao montar
+  private shared = new Map<string, { payload: Payload; at: number; seen: number }>();
+  private sharedBuilding = new Coalescer<Payload>();
 
   constructor(
     private prisma: PrismaService,
     private live: LiveService,
+    private outbox: Outbox,
     bus: LiveBus,
   ) {
     bus.on('summary', (s: MatchSummary) => {
@@ -55,14 +61,33 @@ export class FeedService {
     });
   }
 
-  async feed(tournamentId: string) {
+  /**
+   * Com vários processos no mesmo banco não dá pra remendar um mapa em memória a
+   * cada lance (o lance pode ter entrado por outro processo). Aqui a resposta é
+   * montada do banco e vale por `ttl` ms — a não ser que o navegador já tenha
+   * visto um aviso mais novo (`v`) do que o que existia quando ela foi montada.
+   */
+  private async fresh(key: string, ttl: number, v: string | undefined, build: () => Promise<Payload>) {
+    const { need, mark } = await this.outbox.seen(v);
+    const hit = this.shared.get(key);
+    if (hit && Date.now() - hit.at < ttl && hit.seen >= need) return hit.payload;
+    // a marca é tirada ANTES de ler o banco: o que for lido é no mínimo tão novo quanto ela
+    return this.sharedBuilding.run(`${key}:${mark}`, async () => {
+      const payload = await build();
+      if (this.shared.size > 200) this.shared.clear();
+      this.shared.set(key, { payload, at: Date.now(), seen: mark });
+      return payload;
+    });
+  }
+
+  async feed(tournamentId: string, v?: string) {
+    if (multi()) return this.fresh(`feed:${tournamentId}`, 1000, v, async () => new Payload(JSON.stringify(await this.live.summaries({ tournamentId }))));
     let f = this.feeds.get(tournamentId);
     if (!f) {
       const gen = this.gen.get(tournamentId) ?? 0;
       const matches = await this.building.run(`${tournamentId}:${gen}`, async () => {
-        const rows = await this.prisma.match.findMany({ where: { tournamentId }, select: { id: true }, orderBy: { scheduledAt: 'asc' } });
         const map = new Map<string, MatchSummary>();
-        for (const s of await Promise.all(rows.map((r) => this.live.summary(r.id)))) map.set(s.id, s);
+        for (const s of await this.live.summaries({ tournamentId })) map.set(s.id, s);
         return map;
       });
       f = this.feeds.get(tournamentId);
@@ -74,29 +99,32 @@ export class FeedService {
     return (f.payload ??= new Payload(JSON.stringify([...f.matches.values()].sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt)))));
   }
 
-  async bootstrap(sandbox: boolean) {
+  async bootstrap(sandbox: boolean, v?: string) {
     const key = sandbox ? 'sb' : 'pub';
+    if (multi()) return this.fresh(`boot:${key}`, 5000, v, () => this.buildBootstrap(sandbox));
     const hit = this.boot.get(key);
     if (hit && Date.now() - hit.at < 30_000) return hit.payload;
     const gen = this.bootGen;
-    const payload = await this.bootBuilding.run(`${key}:${gen}`, async () => {
-      const [tournaments, institutions, sports] = await Promise.all([
-        // só o torneio do momento (definido no admin); sem ele, o mais recente ativo
-        this.prisma.tournament.findMany({ where: { isSandbox: sandbox, active: true }, orderBy: [{ isCurrent: 'desc' }, { startsAt: 'desc' }, { createdAt: 'desc' }], take: 1 }),
-        this.prisma.institution.findMany({ where: sandbox ? {} : { isSandbox: false }, orderBy: { name: 'asc' } }),
-        this.prisma.sport.findMany({ orderBy: [{ order: 'asc' }, { name: 'asc' }] }),
-      ]);
-      return new Payload(
-        JSON.stringify({
-          tournaments: tournaments.map(toTournament).map(publicTournament),
-          institutions: institutions.map(toInstitution).map(publicInstitution),
-          sports: sports.map(toSport),
-          sandbox,
-        }),
-      );
-    });
+    const payload = await this.bootBuilding.run(`${key}:${gen}`, () => this.buildBootstrap(sandbox));
     if (gen === this.bootGen) this.boot.set(key, { payload, at: Date.now() });
     return payload;
+  }
+
+  private async buildBootstrap(sandbox: boolean) {
+    const [tournaments, institutions, sports] = await Promise.all([
+      // só o torneio do momento (definido no admin); sem ele, o mais recente ativo
+      this.prisma.tournament.findMany({ where: { isSandbox: sandbox, active: true }, orderBy: [{ isCurrent: 'desc' }, { startsAt: 'desc' }, { createdAt: 'desc' }], take: 1 }),
+      this.prisma.institution.findMany({ where: sandbox ? {} : { isSandbox: false }, orderBy: { name: 'asc' } }),
+      this.prisma.sport.findMany({ orderBy: [{ order: 'asc' }, { name: 'asc' }] }),
+    ]);
+    return new Payload(
+      JSON.stringify({
+        tournaments: tournaments.map(toTournament).map(publicTournament),
+        institutions: institutions.map(toInstitution).map(publicInstitution),
+        sports: sports.map(toSport),
+        sandbox,
+      }),
+    );
   }
 
   /** Imagem decodificada do data URL, guardada por versão. */
@@ -118,6 +146,19 @@ export class FeedService {
   }
 }
 
+/** Está de pé? Confere também o banco (a vitrine e o deploy perguntam aqui). */
+@Controller('api/saude')
+export class HealthController {
+  constructor(private prisma: PrismaService) {}
+
+  @Get()
+  @Header('Cache-Control', 'no-store')
+  async health() {
+    await this.prisma.$queryRaw`SELECT 1`;
+    return { ok: true, serverTime: Date.now() };
+  }
+}
+
 @Controller('api/public')
 export class PublicController {
   constructor(
@@ -128,8 +169,8 @@ export class PublicController {
   ) {}
 
   @Get('bootstrap')
-  async bootstrap(@Query('sandbox') sandbox: string, @Req() req: Request, @Res() res: Response) {
-    sendPayload(req, res, await this.feed.bootstrap(sandbox === '1'), 5);
+  async bootstrap(@Query('sandbox') sandbox: string, @Query('v') v: string | undefined, @Req() req: Request, @Res() res: Response) {
+    sendPayload(req, res, await this.feed.bootstrap(sandbox === '1', v), 5);
   }
 
   @Get('time')
@@ -139,13 +180,13 @@ export class PublicController {
   }
 
   @Get('tournaments/:id/feed')
-  async tournamentFeed(@Param('id') id: string, @Req() req: Request, @Res() res: Response) {
-    sendPayload(req, res, await this.feed.feed(id), 1);
+  async tournamentFeed(@Param('id') id: string, @Query('v') v: string | undefined, @Req() req: Request, @Res() res: Response) {
+    sendPayload(req, res, await this.feed.feed(id, v), 1);
   }
 
   @Get('tournaments/:id/standings')
-  async tournamentStandings(@Param('id') id: string, @Req() req: Request, @Res() res: Response) {
-    sendPayload(req, res, await this.standings.payload(id), 5);
+  async tournamentStandings(@Param('id') id: string, @Query('v') v: string | undefined, @Req() req: Request, @Res() res: Response) {
+    sendPayload(req, res, await this.standings.payload(id, v), 5);
   }
 
   /** Lance a lance. Sai da memória (sem banco); 404 vem do próprio cache ao vivo. */

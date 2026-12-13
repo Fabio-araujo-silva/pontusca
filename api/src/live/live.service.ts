@@ -1,7 +1,9 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnApplicationBootstrap } from '@nestjs/common';
-import { log } from '../common/log';
+import { randomBytes } from 'crypto';
 import { EventEmitter } from 'events';
-import type { Athlete, Match, MatchEvent, MatchParticipant, MatchPlayer, Sport } from '@prisma/client';
+import type { Athlete, Match, MatchEvent, MatchParticipant, MatchPlayer, Prisma, Sport } from '@prisma/client';
+import { multi, serverless } from '../common/env';
+import { log, reqStore } from '../common/log';
 import { PrismaService } from '../prisma/prisma.service';
 import { Payload } from '../common/payload';
 import { json } from '../common/util';
@@ -39,7 +41,30 @@ interface Entry {
 
 const summaryKey = (s: MatchSummary) => JSON.stringify({ ...s, updatedAt: 0 });
 
-const toEngineEvent = (e: MatchEvent): EngineEvent => ({
+/** Linha de lance pronta pra gravar: id e hora nascem aqui, então o placar é calculado ANTES de ir ao banco. */
+type EventRow = Pick<MatchEvent, 'id' | 'matchId' | 'seq' | 'clientId' | 'type' | 'side' | 'athleteId' | 'athlete2Id' | 'payload' | 'period' | 'clockMs' | 'createdById' | 'createdAt'>;
+const newId = () => `c${randomBytes(12).toString('hex')}`;
+
+/** O que o gerador do sandbox enxerga de um jogo enquanto joga vários lances de uma vez. */
+export interface BatchApi {
+  summary(): MatchSummary;
+  detail(): MatchDetail;
+  events(): EngineEvent[];
+  /** Aplica um lance em memória (grava tudo junto no fim). Lança se o motor recusar. */
+  apply(cmd: MatchCommand): void;
+}
+
+// guardado por requisição: cada jogo é conferido no banco uma vez só por pedido
+const reqMemo = () => {
+  const ctx = reqStore.getStore();
+  return ctx ? (ctx.memo ??= new Map<string, unknown>()) : undefined;
+};
+
+// cada trecho travado segura uma conexão do banco só pra trava: limita quantos
+// rodam juntos neste processo pra sobrar conexão pro trabalho em si
+const MAX_LOCKED = 4;
+
+const toEngineEvent = (e: Pick<MatchEvent, 'id' | 'seq' | 'type' | 'side' | 'athleteId' | 'athlete2Id' | 'payload' | 'period' | 'clockMs' | 'createdAt'>): EngineEvent => ({
   id: e.id,
   seq: e.seq,
   type: e.type as EngineEvent['type'],
@@ -63,6 +88,8 @@ export class LiveService implements OnApplicationBootstrap {
   // uma carga lenta que começou antes de um refresh não sobrescreve a mais nova
   private loading = new Map<string, Promise<Entry>>();
   private gen = new Map<string, number>();
+  private lockedNow = 0;
+  private lockWaiters: (() => void)[] = [];
 
   constructor(
     private prisma: PrismaService,
@@ -74,6 +101,8 @@ export class LiveService implements OnApplicationBootstrap {
    * carrega sob demanda. Subir rápido = menos tempo fora do ar num restart no meio do jogo.
    */
   async onApplicationBootstrap() {
+    // função da Vercel: sobe a cada pedido frio, então nada de aquecer o cache (carrega sob demanda)
+    if (serverless()) return;
     const t0 = Date.now();
     const ids = await this.prisma.match.findMany({
       where: { OR: [{ status: 'LIVE' }, { scheduledAt: { gte: new Date(t0 - 36 * 3600_000), lte: new Date(t0 + 36 * 3600_000) } }] },
@@ -117,12 +146,43 @@ export class LiveService implements OnApplicationBootstrap {
     return (await this.entry(id)).match;
   }
 
+  /** Tudo que o simulador precisa de um jogo, conferindo o banco uma vez só. */
+  async view(id: string) {
+    const e = await this.entry(id);
+    return { summary: e.summary, detail: this.detail(e), events: e.events, sport: e.match.sport, config: e.config };
+  }
+
+  /**
+   * Resumos de vários jogos de uma vez (feed, listas do painel), por ordem de horário.
+   * Com vários processos saem direto da coluna gravada no banco: uma consulta só,
+   * em vez de conferir jogo por jogo.
+   */
+  async summaries(where: Prisma.MatchWhereInput): Promise<MatchSummary[]> {
+    if (!multi()) {
+      const rows = await this.prisma.match.findMany({ where, select: { id: true }, orderBy: { scheduledAt: 'asc' } });
+      return (await Promise.all(rows.map((r) => this.summary(r.id).catch(() => null)))).filter((x): x is MatchSummary => !!x);
+    }
+    const rows = await this.prisma.match.findMany({ where, select: { id: true, summary: true }, orderBy: { scheduledAt: 'asc' } });
+    const list = await Promise.all(
+      rows.map(async (r) => {
+        const s = json<MatchSummary | null>(r.summary, null);
+        // resumo nunca gravado (jogo criado por fora): calcula e grava agora
+        return s && s.id === r.id ? s : this.refresh(r.id).catch(() => null);
+      }),
+    );
+    return list.filter((x): x is MatchSummary => !!x);
+  }
+
+  async summaryMap(ids: string[]): Promise<Map<string, MatchSummary>> {
+    if (!ids.length) return new Map();
+    return new Map((await this.summaries({ id: { in: ids } })).map((s) => [s.id, s]));
+  }
+
   // ------------------------------------------------------------------ escrita
 
-  /** `silent`: gerador do sandbox avançando jogos em massa (não publica nem grava o resumo a cada lance). */
-  async command(user: AuthUser | null, id: string, cmd: MatchCommand, opts: { silent?: boolean } = {}) {
+  async command(user: AuthUser | null, id: string, cmd: MatchCommand) {
     return this.lock(id, async () => {
-      const e = await this.entry(id);
+      const e = await this.entry(id, true);
       this.assertCanOperate(user, e.match);
       if (cmd.clientId && e.byClientId.has(cmd.clientId)) {
         // retry de um comando que já chegou (rede caiu na resposta): não duplica
@@ -130,82 +190,74 @@ export class LiveService implements OnApplicationBootstrap {
         log.info('live.command_duplicate', { match: id, clientId: cmd.clientId, eventId: evId });
         return { summary: e.summary, event: e.events.find((x) => x.id === evId) ?? null, duplicate: true };
       }
-      if (e.match.manualResult) throw new BadRequestException('Este jogo tem resultado lançado manualmente pelo admin.');
-      if (e.match.status === 'POSTPONED' || e.match.status === 'CANCELED') throw new BadRequestException('Jogo adiado ou cancelado.');
-      if (cmd.athleteId && !e.names[cmd.athleteId]) throw new BadRequestException('Atleta fora da escalação deste jogo.');
-      if (cmd.athlete2Id && !e.names[cmd.athlete2Id]) throw new BadRequestException('Atleta fora da escalação deste jogo.');
-
-      // hora do toque no aparelho (fila offline): vale se não for do futuro, não for
-      // anterior ao último lance e tiver no máximo 30 min. Senão, agora.
-      const serverNow = Date.now();
-      const lastAt = e.events.length ? e.events[e.events.length - 1].at : 0;
-      const now = cmd.at && cmd.at <= serverNow + 2000 && serverNow - cmd.at <= 30 * 60_000 ? Math.min(serverNow, Math.max(cmd.at, lastAt)) : serverNow;
-      let draft;
-      try {
-        draft = buildEvent(this.input(e), e.out, cmd, now);
-      } catch (err) {
-        if (err instanceof EngineError) {
-          log.warn('live.rejected', { match: id, reason: err.message, cmd, status: e.match.status, seq: e.match.seq });
-          throw new BadRequestException(err.message);
-        }
-        log.error('live.engine_crash', { match: id, cmd, err, seq: e.match.seq });
-        throw err;
-      }
-      const seq = e.match.seq + 1;
-      const row = await this.prisma.matchEvent.create({
-        data: {
-          matchId: id,
-          seq,
-          clientId: cmd.clientId || null,
-          type: draft.type,
-          side: draft.side ?? null,
-          athleteId: draft.athleteId ?? null,
-          athlete2Id: draft.athlete2Id ?? null,
-          payload: JSON.stringify(draft.payload ?? {}),
-          period: draft.period ?? null,
-          clockMs: draft.clockMs ?? null,
-          createdById: user?.id ?? null,
-          createdAt: new Date(now),
-        },
-      });
-      const ev = toEngineEvent(row);
-      e.events.push(ev);
-      if (row.clientId) e.byClientId.set(row.clientId, row.id);
-      e.match.seq = seq;
-      this.compute(e);
-      if (opts.silent) return { summary: e.summary, event: ev, duplicate: false };
-      // o lance já está no banco: avisa os torcedores antes de gravar o resumo (cache derivado)
+      const d = this.draft(e, cmd, user?.id ?? null);
+      const ev = this.apply(e, d.row);
+      // lance + resumo novo gravados juntos; só depois os torcedores são avisados
+      await this.commit(e, [this.prisma.matchEvent.create({ data: d.row })]);
       this.publish(e, e.out.highlight);
-      await this.persist(e);
       log.info('live.command', {
         match: id,
-        seq,
-        type: draft.type,
-        side: draft.side,
+        seq: d.row.seq,
+        type: d.row.type,
+        side: d.row.side,
         action: (cmd as { payload?: { action?: string } }).payload?.action,
-        athleteId: draft.athleteId,
+        athleteId: d.row.athleteId,
         clientId: cmd.clientId,
         score: `${e.summary.score.home}x${e.summary.score.away}`,
         phase: e.summary.live.phase,
-        ...(serverNow - now > 1500 && { lateMs: serverNow - now }),
+        ...(d.lateMs > 1500 && { lateMs: d.lateMs }),
       });
       return { summary: e.summary, event: ev, duplicate: false };
     });
   }
 
+  /**
+   * Vários lances de uma vez no mesmo jogo (gerador do sandbox avançando jogos
+   * "nos bastidores"): calcula tudo em memória, grava num lote só e publica uma vez.
+   */
+  async batch<T>(id: string, fn: (api: BatchApi) => T | Promise<T>): Promise<T> {
+    return this.lock(
+      id,
+      async () => {
+        const e = await this.entry(id, true);
+        this.assertCanOperate(null, e.match);
+        const rows: EventRow[] = [];
+        let out: T;
+        try {
+          out = await fn({
+            summary: () => e.summary,
+            detail: () => this.detail(e),
+            events: () => e.events,
+            apply: (cmd) => {
+              const d = this.draft(e, cmd, null);
+              this.apply(e, d.row);
+              rows.push(d.row);
+            },
+          });
+        } catch (err) {
+          this.invalidate(id); // a memória ficou na frente do banco
+          throw err;
+        }
+        await this.commit(e, rows.length ? [this.prisma.matchEvent.createMany({ data: rows })] : [], true);
+        this.publish(e, null);
+        return out;
+      },
+      120_000,
+    );
+  }
+
   /** Desfaz (anula) um evento. O placar é recalculado do zero sem ele. */
   async voidEvent(user: AuthUser | null, id: string, eventId: string) {
     return this.lock(id, async () => {
-      const e = await this.entry(id);
+      const e = await this.entry(id, true);
       this.assertCanOperate(user, e.match);
       const row = await this.prisma.matchEvent.findFirst({ where: { id: eventId, matchId: id } });
       if (!row) throw new NotFoundException('Lance não encontrado.');
       if (!row.voided) {
-        await this.prisma.matchEvent.update({ where: { id: eventId }, data: { voided: true, voidedAt: new Date(), voidedById: user?.id ?? null } });
         e.events = e.events.filter((x) => x.id !== eventId);
         this.compute(e);
+        await this.commit(e, [this.prisma.matchEvent.update({ where: { id: eventId }, data: { voided: true, voidedAt: new Date(), voidedById: user?.id ?? null } })], true);
         this.publish(e, null);
-        await this.persist(e);
         log.info('live.void', { match: id, eventId, type: row.type, seq: row.seq, score: `${e.summary.score.home}x${e.summary.score.away}` });
       }
       return { summary: e.summary };
@@ -218,7 +270,7 @@ export class LiveService implements OnApplicationBootstrap {
    */
   async assignAthlete(user: AuthUser | null, id: string, eventId: string, who: { athleteId?: string | null; athlete2Id?: string | null }) {
     return this.lock(id, async () => {
-      const e = await this.entry(id);
+      const e = await this.entry(id, true);
       this.assertCanOperate(user, e.match);
       const ev = e.events.find((x) => x.id === eventId);
       if (!ev) throw new NotFoundException('Lance não encontrado (ou foi desfeito).');
@@ -226,11 +278,10 @@ export class LiveService implements OnApplicationBootstrap {
       const data: { athleteId?: string | null; athlete2Id?: string | null } = {};
       if (who.athleteId !== undefined) data.athleteId = who.athleteId;
       if (who.athlete2Id !== undefined) data.athlete2Id = who.athlete2Id;
-      await this.prisma.matchEvent.update({ where: { id: eventId }, data });
       Object.assign(ev, data);
       this.compute(e);
+      await this.commit(e, [this.prisma.matchEvent.update({ where: { id: eventId }, data })], true);
       this.publish(e, null);
-      await this.persist(e);
       log.info('live.assign_athlete', { match: id, eventId, ...data });
       return { summary: e.summary, event: ev };
     });
@@ -242,8 +293,9 @@ export class LiveService implements OnApplicationBootstrap {
       this.invalidate(id);
       const exists = await this.prisma.match.findUnique({ where: { id }, select: { id: true, tournamentId: true, isSandbox: true } });
       if (!exists) return null;
-      const e = await this.entry(id);
-      await this.persist(e);
+      const e = await this.entry(id, true);
+      // com vários processos, grava sempre: o rev novo avisa os outros que o jogo mudou
+      await this.commit(e, [], multi());
       this.publish(e, null);
       if (structural) this.bus.emit('feed', { tournamentId: e.match.tournamentId, isSandbox: e.match.isSandbox });
       return e.summary;
@@ -269,6 +321,7 @@ export class LiveService implements OnApplicationBootstrap {
     this.cache.delete(id);
     this.loading.delete(id);
     this.gen.set(id, (this.gen.get(id) ?? 0) + 1);
+    reqStore.getStore()?.memo?.delete(`entry:${id}`);
   }
 
   forget(id: string, tournamentId: string, isSandbox: boolean) {
@@ -296,7 +349,39 @@ export class LiveService implements OnApplicationBootstrap {
     throw new ForbiddenException('Você não é o mesário deste jogo.');
   }
 
-  private entry(id: string): Promise<Entry> {
+  /**
+   * Estado do jogo. Num processo só, o cache em memória é a verdade. Com vários
+   * processos no mesmo banco, o cache só vale se o `rev` do jogo não mudou (uma
+   * consulta leve, uma vez por requisição; `fresh` confere de novo, já com o jogo travado).
+   */
+  private entry(id: string, fresh = false): Promise<Entry> {
+    if (!multi()) return this.local(id);
+    const memo = reqMemo();
+    const key = `entry:${id}`;
+    if (!fresh) {
+      const m = memo?.get(key) as Promise<Entry> | undefined;
+      if (m) return m;
+    }
+    const p = this.checked(id);
+    if (memo) {
+      memo.set(key, p);
+      p.catch(() => memo.get(key) === p && memo.delete(key));
+    }
+    return p;
+  }
+
+  private async checked(id: string): Promise<Entry> {
+    const hit = this.cache.get(id);
+    if (hit) {
+      const row = await this.prisma.match.findUnique({ where: { id }, select: { rev: true } });
+      if (row && row.rev === hit.match.rev && this.cache.get(id) === hit) return hit;
+      this.invalidate(id);
+      if (!row) throw new NotFoundException('Jogo não encontrado.');
+    }
+    return this.local(id);
+  }
+
+  private local(id: string): Promise<Entry> {
     const hit = this.cache.get(id);
     if (hit) return Promise.resolve(hit);
     let p = this.loading.get(id);
@@ -368,6 +453,58 @@ export class LiveService implements OnApplicationBootstrap {
     };
   }
 
+  /** Valida o comando contra o estado atual e devolve o lance pronto pra gravar (ainda não aplicado). */
+  private draft(e: Entry, cmd: MatchCommand, userId: string | null) {
+    const id = e.match.id;
+    if (e.match.manualResult) throw new BadRequestException('Este jogo tem resultado lançado manualmente pelo admin.');
+    if (e.match.status === 'POSTPONED' || e.match.status === 'CANCELED') throw new BadRequestException('Jogo adiado ou cancelado.');
+    if (cmd.athleteId && !e.names[cmd.athleteId]) throw new BadRequestException('Atleta fora da escalação deste jogo.');
+    if (cmd.athlete2Id && !e.names[cmd.athlete2Id]) throw new BadRequestException('Atleta fora da escalação deste jogo.');
+
+    // hora do toque no aparelho (fila offline): vale se não for do futuro, não for
+    // anterior ao último lance e tiver no máximo 30 min. Senão, agora.
+    const serverNow = Date.now();
+    const lastAt = e.events.length ? e.events[e.events.length - 1].at : 0;
+    const now = cmd.at && cmd.at <= serverNow + 2000 && serverNow - cmd.at <= 30 * 60_000 ? Math.min(serverNow, Math.max(cmd.at, lastAt)) : serverNow;
+    let draft;
+    try {
+      draft = buildEvent(this.input(e), e.out, cmd, now);
+    } catch (err) {
+      if (err instanceof EngineError) {
+        log.warn('live.rejected', { match: id, reason: err.message, cmd, status: e.match.status, seq: e.match.seq });
+        throw new BadRequestException(err.message);
+      }
+      log.error('live.engine_crash', { match: id, cmd, err, seq: e.match.seq });
+      throw err;
+    }
+    const row: EventRow = {
+      id: newId(),
+      matchId: id,
+      seq: e.match.seq + 1,
+      clientId: cmd.clientId || null,
+      type: draft.type,
+      side: draft.side ?? null,
+      athleteId: draft.athleteId ?? null,
+      athlete2Id: draft.athlete2Id ?? null,
+      payload: JSON.stringify(draft.payload ?? {}),
+      period: draft.period ?? null,
+      clockMs: draft.clockMs ?? null,
+      createdById: userId,
+      createdAt: new Date(now),
+    };
+    return { row, lateMs: serverNow - now };
+  }
+
+  /** Põe o lance no estado em memória e recalcula o placar. */
+  private apply(e: Entry, row: EventRow) {
+    const ev = toEngineEvent(row);
+    e.events.push(ev);
+    if (row.clientId) e.byClientId.set(row.clientId, row.id);
+    e.match.seq = row.seq;
+    this.compute(e);
+    return ev;
+  }
+
   private compute(e: Entry) {
     const m = e.match;
     e.out = runEngine(this.input(e));
@@ -425,7 +562,27 @@ export class LiveService implements OnApplicationBootstrap {
     };
   }
 
-  private async persist(e: Entry) {
+  /** Grava o resumo se mudou (boot e leituras: não regrava o que está igual). */
+  private persist(e: Entry) {
+    return this.save(e);
+  }
+
+  /** Grava e, se o banco recusar, joga fora o estado em memória (ele ficou na frente do banco). */
+  private async commit(e: Entry, ops: Prisma.PrismaPromise<unknown>[] = [], force = false) {
+    try {
+      await this.save(e, ops, force);
+    } catch (err) {
+      this.invalidate(e.match.id);
+      throw err;
+    }
+  }
+
+  /**
+   * Grava o estado do jogo (status, seq, resumo) junto com as operações de lance
+   * recebidas, numa transação só, e sobe o `rev`. Sem operações nem `force`, só
+   * grava se o resumo mudou.
+   */
+  private async save(e: Entry, ops: Prisma.PrismaPromise<unknown>[] = [], force = false) {
     const m = e.match;
     const status = e.summary.status;
     const now = new Date();
@@ -433,10 +590,12 @@ export class LiveService implements OnApplicationBootstrap {
     const finishedAt = status === 'FINISHED' ? (m.finishedAt ?? now) : null;
     // updatedAt muda a cada cálculo: compara sem ele (senão regravava sempre)
     const key = summaryKey(e.summary);
-    if (e.savedKey === key && m.status === status) return;
-    const summaryJson = JSON.stringify(e.summary);
-    await this.prisma.match.update({ where: { id: m.id }, data: { status, seq: m.seq, summary: summaryJson, startedAt, finishedAt } });
-    Object.assign(m, { status, summary: summaryJson, startedAt, finishedAt });
+    if (!ops.length && !force && e.savedKey === key && m.status === status) return;
+    const data = { status, seq: m.seq, summary: JSON.stringify(e.summary), startedAt, finishedAt, rev: m.rev + 1 };
+    const update = this.prisma.match.update({ where: { id: m.id }, data });
+    if (ops.length) await this.prisma.$transaction([...ops, update]);
+    else await update;
+    Object.assign(m, data);
     e.savedKey = key;
   }
 
@@ -444,14 +603,39 @@ export class LiveService implements OnApplicationBootstrap {
     this.bus.emit('summary', e.summary, highlight);
   }
 
-  private lock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  /**
+   * Fila por jogo: um lance (ou edição) de cada vez. Com vários processos no mesmo
+   * banco a fila vale entre eles também: uma transação fica aberta só segurando
+   * uma trava do Postgres com o id do jogo enquanto o trabalho roda.
+   */
+  private lock<T>(id: string, fn: () => Promise<T>, ms = 30_000): Promise<T> {
+    const guarded = multi() ? () => this.dbLock(id, fn, ms) : fn;
     const prev = this.locks.get(id) ?? Promise.resolve();
-    const run = prev.then(fn, fn);
+    const run = prev.then(guarded, guarded);
     const tail = run.catch(() => undefined);
     this.locks.set(id, tail);
     void tail.then(() => {
       if (this.locks.get(id) === tail) this.locks.delete(id);
     });
     return run;
+  }
+
+  private async dbLock<T>(id: string, fn: () => Promise<T>, ms: number): Promise<T> {
+    if (this.lockedNow >= MAX_LOCKED) await new Promise<void>((r) => this.lockWaiters.push(r));
+    else this.lockedNow++;
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`match:${id}`}, 0))`;
+          return fn();
+        },
+        { maxWait: 15_000, timeout: ms },
+      );
+    } finally {
+      // passa a vez direto pro próximo da fila (o contador nem desce)
+      const next = this.lockWaiters.shift();
+      if (next) next();
+      else this.lockedNow--;
+    }
   }
 }
