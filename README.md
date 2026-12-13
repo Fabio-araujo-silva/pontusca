@@ -308,6 +308,8 @@ Ajuste `app` e `WEB_ORIGIN` no `fly.toml`. **Rode uma máquina só**: o SQLite e
 
 Qualquer host com Docker e volume persistente serve (Railway, Render, VPS). Monte o volume e aponte `DATABASE_URL=file:/caminho/no/volume.db`.
 
+**Vercel** (sem servidor, com Postgres): o mesmo código roda como uma função, com tempo real por consulta no lugar do WebSocket. Publica sozinho a cada push na `main`. O que muda e por quê está em [docs/vercel.md](docs/vercel.md).
+
 ## Estrutura
 
 ```

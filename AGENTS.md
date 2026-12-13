@@ -46,7 +46,7 @@ Rode `npm test` e `npm run typecheck` antes de considerar algo pronto. Mudou reg
 1. **Placar = reduce(eventos).** Nunca grave placar "na mão". Todo lance vira `MatchEvent` (via `LiveService.command` → `buildEvent` valida → `runEngine` recalcula). Desfazer = `voided: true`. Resultado manual do admin é `Match.manualResult` (sobrepõe o motor).
 2. **`api/src/shared` roda nos dois lados.** O console do mesário usa o mesmo motor pra atualização otimista. Não importe nada de Node/Nest/Prisma ali.
 3. **Idempotência.** Comandos têm `clientId`; retry do mesário offline não pode duplicar. A atribuição de autor ("marca agora, autor depois") é `PATCH /api/mesa/matches/:id/events/:eventId` e também passa pela fila offline (`web/src/pages/mesa/useConsole.ts`).
-4. **Um processo só.** Cache ao vivo e barramento (`LiveBus`) são em memória e o banco é SQLite: deploy com **uma** instância. Escalar = trocar pra Postgres (schema já evita enums/Json nativos) + adapter Redis do Socket.IO.
+4. **Dois modos, um código.** Com SQLite é **um processo só**: cache ao vivo e barramento (`LiveBus`) em memória, WebSocket. Com Postgres (Vercel) são vários processos: cache conferido por `Match.rev`, fila por jogo no banco, avisos pela tabela `LiveTick` e tempo real por consulta. Quem decide é `api/src/common/env.ts` (`multi()`, `serverless()`). Mexeu no `LiveService`, no feed ou no simulador? Tem que funcionar nos dois — leia `docs/vercel.md`.
 5. **Público só vê o torneio do momento** (`Tournament.isCurrent`, um por ambiente real/sandbox). Sandbox (`isSandbox`) nunca aparece no público sem `?sandbox=1`.
 6. **Jogos com `#manual` nas observações** são ignorados pelo simulador do sandbox (roteiros controlados). O marcador é escondido na UI.
 
@@ -105,4 +105,5 @@ npm run logs -- --follow          # ao vivo
 - API: `curl 127.0.0.1:3000/api/public/time`.
 - Sandbox: `POST /api/admin/sandbox/generate {"matches":60,"live":7,"finished":34,"fullDay":true,"allTeams":true}` e `POST /api/admin/sandbox/start {"speed":1}` (token de admin).
 - Público em modo sandbox: `http://localhost:5173/?sandbox=1`.
+- Modo Vercel: `npm run build:vercel` monta `.vercel/output` (precisa de um Postgres em `DATABASE_URL` pra testar de verdade; o script devolve o cliente do Prisma pro SQLite no fim).
 - Carga: 1000 sockets no feed medidos com p99 ~114 ms (script de referência no histórico; refaça se mexer no gateway).
